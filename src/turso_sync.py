@@ -177,6 +177,24 @@ def _backup_replica_files(db_path: str) -> None:
     _prune_old_backups(backups_root, BACKUP_RETENTION_COUNT)
 
 
+_TRANSIENT_STREAM_ERROR_MARKERS = (
+    "stream was idle for too long",  # remote rolled back an idle interactive transaction
+    "stream not found",  # Hrana stream expired between statements
+    "stream expired",
+)
+
+
+def is_transient_stream_error(exc: BaseException) -> bool:
+    """True for Turso/Hrana errors where the remote dropped the write session.
+
+    The transaction was rolled back remotely, so re-running the whole write
+    session on a freshly opened replica connection is safe and is what Turso's
+    own error text asks for ("retry the transaction").
+    """
+    message = str(exc).lower()
+    return any(marker in message for marker in _TRANSIENT_STREAM_ERROR_MARKERS)
+
+
 def _connect_libsql(db_path: str, sync_url: str, auth_token: str):
     try:
         import libsql  # type: ignore
@@ -274,15 +292,27 @@ class TursoReplicaConnection:
             return
         self._connection.commit()
 
-    def close(self) -> None:
+    def close(self, commit: bool = True) -> None:
+        """Close the connection, then checkpoint and back up the DB files.
+
+        ``commit=False`` rolls back instead: used when the ``with`` body raised,
+        so a half-finished write session is never committed to the remote.
+        """
         if self._connection is None:
             return
         logger.info("Closing product catalog DB connection '%s'.", self._db_path)
-        try:
-            # Never let pending writes be silently dropped by close().
-            self._connection.commit()
-        except Exception as exc:
-            logger.warning("Failed to commit pending changes before close: %s", exc)
+        if commit:
+            try:
+                # Never let pending writes be silently dropped by close().
+                self._connection.commit()
+            except Exception as exc:
+                logger.warning("Failed to commit pending changes before close: %s", exc)
+        else:
+            try:
+                self._connection.rollback()
+            except Exception as exc:
+                # The remote may already have rolled the transaction back itself.
+                logger.debug("Ignoring error while rolling back on close: %s", exc)
         try:
             self._connection.close()
         except Exception as exc:
@@ -295,5 +325,5 @@ class TursoReplicaConnection:
         return self.open()
 
     def __exit__(self, exc_type, exc_value, traceback) -> bool:
-        self.close()
+        self.close(commit=exc_type is None)
         return False

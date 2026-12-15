@@ -14,7 +14,9 @@ class ScrapeConsolidatedProcessor:
                 (session_date,),
             ).rowcount
 
-            connection.execute(
+            # rowcount of the INSERT ... SELECT equals the rows now in the target (it was
+            # just cleared), so no follow-up SELECT COUNT round trip to Turso is needed.
+            saved_rows = connection.execute(
                 f"""
                 INSERT INTO {self.TABLE_NAME} (
                     session_date,
@@ -47,12 +49,7 @@ class ScrapeConsolidatedProcessor:
                 WHERE rn = 1
                 """,
                 (session_date,),
-            )
-
-            saved_rows = connection.execute(
-                f"SELECT COUNT(1) FROM {self.TABLE_NAME} WHERE session_date = ?",
-                (session_date,),
-            ).fetchone()[0]
+            ).rowcount
         except Exception as exc:
             if "no such table" in str(exc).lower() and "scrape_detailed" in str(exc).lower():
                 raise RuntimeError(

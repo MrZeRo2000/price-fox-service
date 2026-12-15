@@ -13,7 +13,9 @@ class ScrapeAnalysisProcessor:
                 f"DELETE FROM {self.TABLE_NAME}"
             ).rowcount
 
-            connection.execute(
+            # rowcount of the INSERT ... SELECT equals the rows now in the target (it was
+            # just cleared), so no follow-up SELECT COUNT round trip to Turso is needed.
+            saved_rows = connection.execute(
                 f"""
                 INSERT INTO {self.TABLE_NAME} (
                     product_id,
@@ -98,10 +100,7 @@ class ScrapeAnalysisProcessor:
                 LEFT JOIN median_per_product m
                     ON m.product_id = c.product_id
                 """
-            )
-            saved_rows = connection.execute(
-                f"SELECT COUNT(1) FROM {self.TABLE_NAME}"
-            ).fetchone()[0]
+            ).rowcount
         except Exception as exc:
             if "no such table" in str(exc).lower() and "scrape_consolidated" in str(exc).lower():
                 raise RuntimeError(

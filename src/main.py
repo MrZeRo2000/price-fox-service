@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import json
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -10,8 +11,15 @@ from cfg import CatalogConfig
 from config.settings import resolve_configuration_settings
 from repositories import ScrapeStatsRepository, persist_latest_scrape_results
 from scraper import run_pipeline
-from turso_sync import TursoReplicaConnection, load_turso_sync_configuration
+from turso_sync import (
+    TursoReplicaConnection,
+    is_transient_stream_error,
+    load_turso_sync_configuration,
+)
 from version import APP_VERSION
+
+PERSIST_MAX_ATTEMPTS = 3
+PERSIST_RETRY_DELAY_SECONDS = 5
 
 
 class _NoOpReplica:
@@ -46,6 +54,41 @@ def _log_resolved_configuration(
     }
     logger.info("Resolved configuration:")
     logger.info(json.dumps(resolved_configuration, indent=2, ensure_ascii=False))
+
+
+def _persist_with_retry(product_catalog_replica, catalog_config: CatalogConfig) -> dict:
+    """Persist the latest session in its own short replica session, retrying
+    when Turso drops the write stream mid-transaction.
+
+    Each attempt re-enters the replica context, i.e. a fresh connection and a
+    fresh sync, so a retry never reuses a dead Hrana stream. The persist step
+    is idempotent (delete-then-insert for the session, full refresh of the
+    derived tables), and a failed attempt is rolled back on exit, so re-running
+    it cannot duplicate or half-apply data.
+    """
+    for attempt in range(1, PERSIST_MAX_ATTEMPTS + 1):
+        started = time.monotonic()
+        try:
+            with product_catalog_replica as replica:
+                collect_results = persist_latest_scrape_results(
+                    catalog_config, replica.connection
+                )
+            logger.info(
+                f"Persisted scrape results in {time.monotonic() - started:.1f}s "
+                f"(attempt {attempt}/{PERSIST_MAX_ATTEMPTS})."
+            )
+            return collect_results
+        except Exception as exc:
+            if attempt == PERSIST_MAX_ATTEMPTS or not is_transient_stream_error(exc):
+                raise
+            delay_seconds = PERSIST_RETRY_DELAY_SECONDS * attempt
+            logger.warning(
+                f"Turso dropped the write session after {time.monotonic() - started:.1f}s "
+                f"(attempt {attempt}/{PERSIST_MAX_ATTEMPTS}): {exc}. "
+                f"Retrying in {delay_seconds}s with a fresh connection."
+            )
+            time.sleep(delay_seconds)
+    raise AssertionError("unreachable")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -186,10 +229,9 @@ def main() -> int:
         logger.info(f"Parsed records: {len(parse_results)}")
         logger.info(f"Successful parses: {successful_parses}")
 
-        with product_catalog_replica as replica:
-            result["collect_results"] = persist_latest_scrape_results(
-                catalog_config, replica.connection
-            )
+        result["collect_results"] = _persist_with_retry(
+            product_catalog_replica, catalog_config
+        )
     except Exception as exc:
         logger.error(f"Scraper failed: {exc}")
         return 1

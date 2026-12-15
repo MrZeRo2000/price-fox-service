@@ -9,6 +9,8 @@ class ScrapeDetailedRepository(BaseSqliteRepository):
 
     TABLE_NAME = "scrape_detailed"
     RETENTION_DAYS = 30
+    # 7 bound parameters per row; 500 rows stays far below SQLite's variable limit.
+    INSERT_CHUNK_SIZE = 500
 
     def replace_session_rows(
         self,
@@ -31,14 +33,22 @@ class ScrapeDetailedRepository(BaseSqliteRepository):
                 f"DELETE FROM {self.TABLE_NAME} WHERE session_date = ?",
                 (session_date,),
             ).rowcount
-            connection.executemany(
-                (
-                    f"INSERT INTO {self.TABLE_NAME} "
-                    "(session_date, product_id, url_id, url, parsed_status, parsed_value, parse_error) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?)"
-                ),
-                rows,
-            )
+            # One multi-row INSERT per chunk instead of executemany(): on a Turso
+            # replica every statement inside the write transaction is a remote
+            # round trip (~0.2-0.6s), so executemany() over ~35 rows alone kept the
+            # transaction open for ~8s and made it prone to "stream was idle for
+            # too long" rollbacks.
+            for chunk_start in range(0, len(rows), self.INSERT_CHUNK_SIZE):
+                chunk = rows[chunk_start : chunk_start + self.INSERT_CHUNK_SIZE]
+                placeholders = ", ".join(["(?, ?, ?, ?, ?, ?, ?)"] * len(chunk))
+                connection.execute(
+                    (
+                        f"INSERT INTO {self.TABLE_NAME} "
+                        "(session_date, product_id, url_id, url, parsed_status, parsed_value, parse_error) "
+                        f"VALUES {placeholders}"
+                    ),
+                    tuple(value for row in chunk for value in row),
+                )
             cutoff_date = int(
                 (
                     datetime.strptime(str(session_date), "%Y%m%d")
