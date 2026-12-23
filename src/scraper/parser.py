@@ -74,7 +74,8 @@ class Parser:
                 local_files_only=True,
             )
             return True
-        except Exception:
+        except Exception as e:
+            logger.warning(f"Local cache check failed for {self.model_id}: {e}")
             return False
 
     def _ensure_model_available_locally(self):
